@@ -11,6 +11,7 @@ RUN apt update && apt install -y --no-install-recommends \
     g++ \
     python3.9-dev \
     python3.9-venv \
+    vim \
     wget
 
 # Switch to a limited user
@@ -22,10 +23,20 @@ USER $LIMITED_USER
 # do not expand the tilde (~) character to /home/<user>, so define a temporary variable to use instead.
 ARG HOME_DIR=/home/$LIMITED_USER
 
+# Download the pretrained emotion classifier
+RUN mkdir -p ~/hay_say/temp_downloads/moss_tts_local_clipper_checkpoint/ && \
+    wget https://huggingface.co/ZDisket/MOSS-TTS-PNY/resolve/main/moss_tts_local_clipper_checkpoint/tokenizer.json --directory-prefix=$HOME_DIR/hay_say/temp_downloads/moss_tts_local_clipper_checkpoint/
+
 # Download the pretrained audio tokenizer models.
 RUN mkdir -p ~/hay_say/temp_downloads/moss_audio_tokenizer/ && \
     wget https://huggingface.co/ZDisket/MOSS-TTS-PNY/resolve/main/moss_audio_tokenizer/model-00001-of-00002.safetensors --directory-prefix=$HOME_DIR/hay_say/temp_downloads/moss_audio_tokenizer/ && \
     wget https://huggingface.co/ZDisket/MOSS-TTS-PNY/resolve/main/moss_audio_tokenizer/model-00002-of-00002.safetensors --directory-prefix=$HOME_DIR/hay_say/temp_downloads/moss_audio_tokenizer/
+
+# Download the pretrained Inverse Short-Time Fourier Transform vocoder
+RUN mkdir -p ~/hay_say/temp_downloads/istftnet2_decoder4_50hz/ && \
+    wget https://huggingface.co/ZDisket/MOSS-TTS-PNY/resolve/main/istftnet2_decoder4_50hz/istftnet2_decoder.onnx --directory-prefix=$HOME_DIR/hay_say/temp_downloads/istftnet2_decoder4_50hz/ && \
+    wget https://huggingface.co/ZDisket/MOSS-TTS-PNY/resolve/main/istftnet2_decoder4_50hz/istftnet2_decoder_cpu.ts --directory-prefix=$HOME_DIR/hay_say/temp_downloads/istftnet2_decoder4_50hz/ && \
+    wget https://huggingface.co/ZDisket/MOSS-TTS-PNY/resolve/main/istftnet2_decoder4_50hz/istftnet2_decoder_cuda.ts --directory-prefix=$HOME_DIR/hay_say/temp_downloads/istftnet2_decoder4_50hz/
 
 # Create virtual environments for MOSS-TTS and Hay Say's moss_tts_server.
 RUN python3.9 -m venv ~/hay_say/.venvs/moss_tts; \
@@ -40,7 +51,8 @@ RUN ~/hay_say/.venvs/moss_tts/bin/pip install \
     --no-cache-dir \
     --extra-index-url https://download.pytorch.org/whl/cu118 \
     gradio==4.44.1 \
-    numpy==2.0.2 \
+    huggingface-hub==0.36.2 \
+    numpy==1.26.4 \
     onnxruntime-gpu==1.16.3 \
     safetensors==0.7.0 \
     torch==2.6.0+cu118 \
@@ -48,11 +60,24 @@ RUN ~/hay_say/.venvs/moss_tts/bin/pip install \
     transformers==4.57.6 \
     triton==3.2.0
 
+# This Dockerfile was originally developed using the following constraints after some trial and error:
+#    gradio
+#    huggingface-hub<1.0
+#    numpy<2
+#    onnxruntime-gpu
+#    safetensors
+#    torch==2.6.0+cu118
+#    torchaudio==2.6.0+cu118
+#    transformers
+#    triton
+# And then pip-freeze was used to pin the dependencies.
+# The transformers module requires huggingface-hub<1.0 (https://huggingface.co/blog/huggingface-hub-v1)
+# The onnxruntime module also apparently requires numpy<2
+
 # Install the dependencies for the MOSS-TSS interface code.
 RUN ~/hay_say/.venvs/moss_tts_server/bin/pip install --timeout=300 --no-cache-dir \
     hay_say_common==1.0.8 \
-    jsonschema==4.25.1 \
-    safetensors==0.7.0
+    jsonschema==4.25.1
 
 # Clone ZDisket's modified version of MOSS-TTS and checkout a specific commit that is known to work with this docker
 # file and with Hay Say.
@@ -60,11 +85,26 @@ RUN git clone -b main --single-branch -q https://huggingface.co/ZDisket/MOSS-TTS
 WORKDIR $HOME_DIR/hay_say/moss_tts
 RUN git reset --hard 74ac54a5ab89d1803b68a0a83450eb4682603f1d # Jun 30, 2026
 
+# Edit a couple of files to remove a python feature that is not supported in python 3.9
+RUN sed -i 's\| None\\'  ~/hay_say/moss_tts/moss_audio_tokenizer/configuration_moss_audio_tokenizer.py && \
+    sed -i 's\| None\\'  ~/hay_say/moss_tts/moss_audio_tokenizer/modeling_moss_audio_tokenizer.py
+
+# Remove a couple of lines that prevent the CPU torch_fp16 vocoder from loading
+RUN sed '177,178d'  ~/hay_say/moss_tts/moss_tts_torchopt_runner_bundle/portable_tts_runtime.py
+
 ## Clone the Hay Say interface code
 RUN git clone -b main --single-branch -q https://github.com/hydrusbeta/moss_tts_server.git ~/hay_say/moss_tts_server
 
-# Move the pretrained models to the expected directories.
-RUN mv ~/hay_say/temp_downloads/moss_audio_tokenizer/* ~/hay_say/moss_tts/moss_audio_tokenizer
+# Delete LFS pointers and move the pretrained models to the expected directories.
+RUN rm ~/hay_say/moss_tts/moss_tts_local_clipper_checkpoint/tokenizer.json && \
+    rm ~/hay_say/moss_tts/istftnet2_decoder4_50hz/istftnet2_* &&\
+    mv ~/hay_say/temp_downloads/istftnet2_decoder4_50hz/* ~/hay_say/moss_tts/istftnet2_decoder4_50hz && \
+    mv ~/hay_say/temp_downloads/moss_tts_local_clipper_checkpoint/* ~/hay_say/moss_tts/moss_tts_local_clipper_checkpoint && \
+    mv ~/hay_say/temp_downloads/moss_audio_tokenizer/* ~/hay_say/moss_tts/moss_audio_tokenizer
+
+# Delete the multispeaker model (this will be downloaded through hay_say_ui and saved to a Docker volume instead)
+RUN rm ~/hay_say/moss_tts/moss_tts_local_clipper_checkpoint/pytorch_model-00001-of-00002.bin && \
+    rm ~/hay_say/moss_tts/moss_tts_local_clipper_checkpoint/pytorch_model-00002-of-00002.bin
 
 # Expose port 6582, the port that Hay Say uses for MOSS-TTS.
 # Also expose port 7860, in case someone wants to use the default port of the gradio UI.
