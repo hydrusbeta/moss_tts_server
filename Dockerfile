@@ -9,6 +9,7 @@ RUN apt update && apt install -y --no-install-recommends \
     git \
     gcc \
     g++ \
+    libsndfile1 \
     python3.9-dev \
     python3.9-venv \
     vim \
@@ -90,7 +91,13 @@ RUN sed -i 's\| None\\'  ~/hay_say/moss_tts/moss_audio_tokenizer/configuration_m
     sed -i 's\| None\\'  ~/hay_say/moss_tts/moss_audio_tokenizer/modeling_moss_audio_tokenizer.py
 
 # Remove a couple of lines that prevent the CPU torch_fp16 vocoder from loading
-RUN sed '177,178d'  ~/hay_say/moss_tts/moss_tts_torchopt_runner_bundle/portable_tts_runtime.py
+RUN sed -i '177,178d'  ~/hay_say/moss_tts/moss_tts_torchopt_runner_bundle/portable_tts_runtime.py
+
+# Edit files as needed to enable Audio Top-k filtering
+RUN sed -i '149i\ \ \ \ parser.add_argument("--audio-top-k", type=int, default=0)' ~/hay_say/moss_tts/moss_tts_torchopt_runner_bundle/run_tts_torchopt.py && \
+    sed -i 's\audio_top_k=None,\audio_top_k=args.audio_top_k,\' ~/hay_say/moss_tts/moss_tts_torchopt_runner_bundle/run_tts_torchopt.py && \
+    sed -i 's\audio_top_k=None,\audio_top_k=audio_top_k,\' ~/hay_say/moss_tts/moss_tts_torchopt_runner_bundle/portable_tts_runtime.py && \
+    sed -i 's\if layer_config.get("top_k") is not None:\if layer_config.get("top_k") is not None and layer_config.get("top_k") != 0:\' ~/hay_say/moss_tts/moss_tts_local_clipper_checkpoint/modeling_moss_tts.py
 
 ## Clone the Hay Say interface code
 RUN git clone -b main --single-branch -q https://github.com/hydrusbeta/moss_tts_server.git ~/hay_say/moss_tts_server
@@ -103,8 +110,7 @@ RUN rm ~/hay_say/moss_tts/moss_tts_local_clipper_checkpoint/tokenizer.json && \
     mv ~/hay_say/temp_downloads/moss_audio_tokenizer/* ~/hay_say/moss_tts/moss_audio_tokenizer
 
 # Delete the multispeaker model (this will be downloaded through hay_say_ui and saved to a Docker volume instead)
-RUN rm ~/hay_say/moss_tts/moss_tts_local_clipper_checkpoint/pytorch_model-00001-of-00002.bin && \
-    rm ~/hay_say/moss_tts/moss_tts_local_clipper_checkpoint/pytorch_model-00002-of-00002.bin
+RUN rm -r ~/hay_say/moss_tts/moss_tts_local_clipper_checkpoint
 
 # Expose port 6582, the port that Hay Say uses for MOSS-TTS.
 # Also expose port 7860, in case someone wants to use the default port of the gradio UI.
