@@ -1,5 +1,5 @@
 # Build as:
-# build --tag hydrusbeta/hay_say:moss_tts_triton_client .
+# docker build --tag hydrusbeta/hay_say:moss_tts_triton_client .
 
 FROM python:3.10.16-bullseye
 ENV TZ=Etc/GMT
@@ -7,8 +7,6 @@ RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
 RUN apt update && apt install -y --no-install-recommends \
     git \
     libsndfile1 \
-    python3.9-dev \
-    python3.9-venv \
     vim \
     wget
 

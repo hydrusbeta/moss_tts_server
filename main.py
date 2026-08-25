@@ -62,7 +62,8 @@ def register_methods(cache, max_new_tokens):
 
     @app.route('/gpu-info', methods=['GET'])
     def get_gpu_info():
-        return hsc.get_gpu_info_from_another_venv(PYTHON_EXECUTABLE)
+        # triton_edition does not support CPU yet.
+        return []
 
     def get_emotion_index(emotion, character):
         emotions = get_available_traits(character)
