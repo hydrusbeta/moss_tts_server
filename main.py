@@ -5,30 +5,33 @@ import os.path
 import subprocess
 import tempfile
 import traceback
+import wave
 
 import hay_say_common as hsc
 import jsonschema
-import soundfile
 from flask import Flask, request
 from hay_say_common.cache import Stage
 from jsonschema import ValidationError
+import numpy as np
+import tritonclient.http as httpclient
+from tritonclient.utils import *
 
 ARCHITECTURE_NAME = 'moss_tts'
-ARCHITECTURE_ROOT = os.path.join(hsc.ROOT_DIR, ARCHITECTURE_NAME)
-TEMP_FILE_EXTENSION = '.wav'
-OUTPUT_PREFIX = 'moss_tts_out' # The CLI requires that we specify a filename prefix, not just a directory.
-
-PYTHON_EXECUTABLE = os.path.join(hsc.ROOT_DIR, '.venvs', ARCHITECTURE_NAME, 'bin', 'python')
-INFERENCE_CODE_PATH = os.path.join(ARCHITECTURE_ROOT, 'moss_tts_torchopt_runner_bundle', 'run_tts_torchopt.py')
-
+PYTHON_EXECUTABLE = 'python3'
 CHECKPOINT_DIR = 'moss_tts_local_clipper_checkpoint'
 
 # From https://huggingface.co/OpenMOSS-Team/MOSS-TTS#supported-languages
 SUPPORTED_LANGUAGES = ['zh', 'es', 'it', 'ru', 'pl', 'da', 'el', 'en', 'fr', 'hu', 'fa', 'pt', 'sv', 'tr', 'de', 'ja', 'ko', 'ar', 'cs']
 
+# global variable. 1 second of generated audio for every ~12.5 tokens
+MAX_NEW_TOKENS = 250
+
 app = Flask(__name__)
 
 def register_methods(cache, max_new_tokens):
+    global MAX_NEW_TOKENS
+    MAX_NEW_TOKENS = max_new_tokens
+
     @app.route('/generate', methods=['POST'])
     def generate() -> (str, int):
         code = 200
@@ -154,63 +157,52 @@ def register_methods(cache, max_new_tokens):
             else:
                 raise Exception(f"{character} was not found in the model. Expected one of: {characters}")
 
-    def is_integer(s):
-        try:
-            int(s)
-            return True
-        except ValueError:
-            return False
-
-    def is_valid_GPU(gpu_id):
-        gpus = get_gpu_info()
-        if is_integer(gpu_id):
-            return 0 <= int(gpu_id) < len(gpus)
-        else:
-            return gpu_id in [gpu['Name'] for gpu in gpus]
-
     def execute_program(user_text, character, style_text, language, emotion, emotion_energy, audio_temperature,
-                        audio_top_k, audio_top_p, repetition_penalty, rvq_codebook_layers, gpu_id, tempdir):
-        character_dir = hsc.character_dir(ARCHITECTURE_NAME, character)
-        use_gpu = is_valid_GPU(gpu_id)
-        arguments = [
-            # Pass user inputs
-            '--text', user_text,
-            '--checkpoint', os.path.join(character_dir, CHECKPOINT_DIR),
-            '--speaker-id', str(get_character_index(character)),
-            *(['--style-text', style_text] if style_text is not None and style_text != "" else [None, None]),
-            *(['--language', language] if language is not None and language != "" else [None, None]),
-            *(['--style-emotion-id', str(get_emotion_index(emotion, character))] if emotion is not None and emotion != "" else [None, None]),
-            *(['--style-energy', str(emotion_energy)] if emotion_energy is not None else [None, None]),
-            *(['--audio-temperature', str(audio_temperature)] if audio_temperature is not None else [None, None]),
-            *(['--audio-top-k', str(audio_top_k)] if audio_top_k is not None else [None, None]),
-            *(['--audio-top-p', str(audio_top_p)] if audio_top_p is not None else [None, None]),
-            *(['--audio-repetition-penalty', str(repetition_penalty)] if repetition_penalty is not None else [None, None]),
-            *(['--n-vq-for-inference', str(rvq_codebook_layers)] if rvq_codebook_layers is not None else [None, None]),
-            # Configure output location
-            '--output-prefix', os.path.join(tempdir, OUTPUT_PREFIX),
-            # Use default values from the gradio demo where they differ from the CLI default values
-            '--vocoder-bucket-frames', '64',
-            '--triton-top-p',
-            '--packed-local-qkv',
-            '--packed-local-mlp',
-            '--static-packed-weights',
-            # Generate only a single output
-            '--warmup', '0',
-            '--repeat', '1',
-            # turn off torch optimization and compilation. These slow things down if you're only doing 1 generation.
-            '--torch-opt-mode', 'none',
-            '--no-compile-global-transformer',
-            # Limit the allowed length of generated audio. ~20 seconds by default.
-            '--max-new-tokens', str(max_new_tokens),
-            # Configure for CPU or GPU. Onnx is currently not supported in Hay Say.
-            '--decoder4-features-runtime', 'torch_fp16', # Same for both CPU and GPU on torch. Onnx would use 'onnx'
-            *(['--decoder4-features-onnx', '~/hay_say/moss_tts/istftnet2_decoder4_50hz/istftnet2_decoder_cuda.ts'] if use_gpu else ['--decoder4-features-onnx', '~/hay_say/moss_tts/istftnet2_decoder4_50hz/istftnet2_decoder_cpu.ts']), # Onnx would use '~/hay_say/moss_tts/istftnet2_decoder4_50hz/istftnet2_decoder.onnx'
-            *(['--decoder-runtime', 'torchscript_cuda'] if use_gpu else ['--decoder-runtime', 'torchscript_cpu']), # Onnx would use 'onnx_cpu'
-            *(['--decoder4-provider', 'CUDAExecutionProvider'] if use_gpu else ['--decoder4-provider', 'CPUExecutionProvider']), # I think onnx would use 'CPUExecutionProvider' too. The full set of options are: ['TensorrtExecutionProvider', 'CUDAExecutionProvider', 'AzureExecutionProvider', 'CPUExecutionProvider']
+              audio_top_k, audio_top_p, repetition_penalty, rvq_codebook_layers, gpu_id, tempdir):
+        global MAX_NEW_TOKENS
+
+        client = httpclient.InferenceServerClient(url="moss_tts_triton:8000", network_timeout=300)
+
+        # Wrap inputs
+        user_text = np.array([user_text.encode("utf-8")], dtype='object')
+        n_vq = np.array([rvq_codebook_layers], dtype=np.uint16)
+        audio_temperature = np.array([audio_temperature], dtype=np.float32)
+        audio_top_p = np.array([audio_top_p], dtype=np.float32)
+        audio_top_k = np.array([audio_top_k], dtype=np.uint16)
+        repetition_penalty = np.array([repetition_penalty], dtype=np.uint16)
+        speaker_id = np.array([get_character_index(character)], dtype=np.uint16)
+        language = np.array([language.encode("utf-8")], dtype='object')
+        emotion_id = np.array([get_emotion_index(emotion, character)], dtype=np.uint16)
+        emotion_energy = np.array([emotion_energy], dtype=np.float32)
+        max_new_tokens = np.array([MAX_NEW_TOKENS], dtype=np.uint16)
+        input_tensors = [
+            httpclient.InferInput("text", shape=user_text.shape, datatype="BYTES").set_data_from_numpy(user_text),
+            httpclient.InferInput("n_vq", n_vq.shape, datatype="UINT16").set_data_from_numpy(n_vq),
+            httpclient.InferInput("audio_temperature", audio_temperature.shape, datatype="FP32").set_data_from_numpy(audio_temperature),
+            httpclient.InferInput("audio_top_p", audio_top_p.shape, datatype="FP32").set_data_from_numpy(audio_top_p),
+            httpclient.InferInput("audio_top_k", audio_top_k.shape, datatype="UINT16").set_data_from_numpy(audio_top_k),
+            httpclient.InferInput("repetition_penalty", repetition_penalty.shape, datatype="UINT16").set_data_from_numpy(repetition_penalty),
+            httpclient.InferInput("speaker_id", speaker_id.shape, datatype="UINT16").set_data_from_numpy(speaker_id),
+            httpclient.InferInput("language", language.shape, datatype="BYTES").set_data_from_numpy(language),
+            httpclient.InferInput("emotion_id", emotion_id.shape, datatype="UINT16").set_data_from_numpy(emotion_id),
+            httpclient.InferInput("emotion_energy", emotion_energy.shape, datatype="FP32").set_data_from_numpy(emotion_energy),
+            httpclient.InferInput("max_new_tokens", max_new_tokens.shape, datatype="UINT16").set_data_from_numpy(max_new_tokens),
         ]
-        arguments = [argument for argument in arguments if argument]  # Removes all "None" objects in the list.
-        env = hsc.select_hardware(gpu_id)
-        subprocess.run([PYTHON_EXECUTABLE, INFERENCE_CODE_PATH, *arguments], env=env)
+
+        # Call Triton for inference
+        query_response = client.infer(
+            model_name='moss_tts',
+            inputs=input_tensors
+        )
+
+        # Get output and write to file
+        audio = query_response.as_numpy("audio")
+        path = os.path.join(tempdir, 'output.wav')
+        with wave.open(path, "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(48000)
+            handle.writeframes(audio.tobytes())
 
     def copy_output(tempdir, output_filename_sans_extension, session_id):
         array_output, sr_output = hsc.read_audio(hsc.get_single_file_with_extension(tempdir, '.wav'))
