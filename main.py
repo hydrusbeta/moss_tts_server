@@ -162,7 +162,7 @@ def register_methods(cache, max_new_tokens):
               audio_top_k, audio_top_p, repetition_penalty, rvq_codebook_layers, gpu_id, tempdir):
         global MAX_NEW_TOKENS
 
-        client = httpclient.InferenceServerClient(url="moss_tts_triton:8000", network_timeout=300)
+        client = httpclient.InferenceServerClient(url="moss_tts_triton:8000", network_timeout=900)
 
         # Wrap inputs
         user_text = np.array([user_text.encode("utf-8")], dtype='object')
@@ -170,7 +170,7 @@ def register_methods(cache, max_new_tokens):
         audio_temperature = np.array([audio_temperature], dtype=np.float32)
         audio_top_p = np.array([audio_top_p], dtype=np.float32)
         audio_top_k = np.array([audio_top_k], dtype=np.uint16)
-        repetition_penalty = np.array([repetition_penalty], dtype=np.uint16)
+        repetition_penalty = np.array([repetition_penalty], dtype=np.float32)
         speaker_id = np.array([get_character_index(character)], dtype=np.uint16)
         language = np.array([language.encode("utf-8")], dtype='object')
         emotion_id = np.array([get_emotion_index(emotion, character)], dtype=np.uint16)
